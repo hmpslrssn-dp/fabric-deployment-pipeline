@@ -57,10 +57,14 @@ on:
     # used to authenticate to Fabric. These are stored once at the org or
     # central-repo level and passed in by each calling workflow.
     #
-    # GH_PAT is a GitHub Personal Access Token with read access to the content
-    # repositories. The central repo's default GITHUB_TOKEN only grants access
-    # to the central repo itself, so a PAT is required to check out a different
-    # repo's code. See the README for how to create and store this token.
+    # GH_PAT is the credential used to check out the content repo. Despite the
+    # name, no Personal Access Token needs to exist: content repos pass their
+    # own built-in GITHUB_TOKEN as this secret (GH_PAT: ${{ secrets.GITHUB_TOKEN }}).
+    # In a reusable workflow the token is scoped to the CALLER's repo, and the
+    # only repo we check out with it is that same caller (inputs.content_repo),
+    # so the built-in token already has the read access it needs — nothing to
+    # create, store, or rotate. The name is kept generic so a real PAT could be
+    # supplied instead if a caller ever needed to deploy from a different repo.
     secrets:
       AZURE_CLIENT_ID:
         required: true
@@ -89,9 +93,11 @@ jobs:
       # path: content puts the files in a subfolder called "content" so they
       # don't collide with the deployment repo files we check out next.
       #
-      # token uses the GH_PAT secret rather than the default GITHUB_TOKEN
-      # because GITHUB_TOKEN is scoped to the repo where the workflow lives
-      # (this central repo), and cannot read other repositories.
+      # token uses the GH_PAT secret. The caller passes its own GITHUB_TOKEN as
+      # GH_PAT, and because that token is scoped to the caller's repo — which is
+      # exactly the repo we're checking out here — it has the read access needed.
+      # We don't rely on github.token directly because, inside a reusable
+      # workflow, secrets must be passed in explicitly by the caller.
       - name: Check out content repo
         uses: actions/checkout@v4
         with:

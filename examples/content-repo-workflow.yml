@@ -15,18 +15,19 @@
 #
 # THINGS TO UPDATE BEFORE USING THIS TEMPLATE
 # --------------------------------------------
+# Everything below is configured on the CONTENT repo (the one this file is
+# copied into) — NOT the central fabric-deployment-pipeline repo. The workspace
+# IDs live with the content, so each content repo owns its own environments.
+#
 # 1. Replace "your-org" with your actual GitHub organisation name throughout
-# 2. Set up GitHub Environments in this repo's Settings → Environments:
+# 2. In THIS content repo, go to Settings → Environments and:
 #      - Create environments named "dev", "test", and "prod"
 #      - On the "prod" environment, add a required reviewer for the approval gate
 #      - On each environment, add a variable: FABRIC_WORKSPACE_ID = <workspace GUID>
-# 3. Store the following secrets at the organisation or repository level:
+# 3. Store the following secrets at the organisation or content-repo level:
 #      - AZURE_CLIENT_ID      (service principal app ID)
 #      - AZURE_CLIENT_SECRET  (service principal secret)
 #      - AZURE_TENANT_ID      (your Azure AD tenant ID)
-#      - GH_PAT               (GitHub PAT with read access to content repos —
-#                              stored in the central deployment repo's secrets,
-#                              not here, as it's used by the central workflow)
 # =============================================================================
 
 name: Deploy to Fabric Workspace
