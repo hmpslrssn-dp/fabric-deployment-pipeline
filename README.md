@@ -16,23 +16,27 @@ fabric-deployment-pipeline/          ← this repo (central)
 
 pbi-sales-reports/                   ← example content repo
   .github/workflows/deploy.yml       ← thin workflow that calls the central one
-  artifacts/
-    reports/
-      sales-report.Report/
-    semantic-models/
+  src/
+    sales/                           ← one sub-folder per data source
       Sales-model.SemanticModel/
-      parameter.yml
+      sales-report.Report/
+      Sales-model.parameter.yml      ← optional, per-model
+    finance/
+      Finance-model.SemanticModel/
+      finance-report.Report/
 ```
 
-Each content repo has three long-lived branches — **dev**, **test**, and **prod** — that map directly to three Fabric workspaces. A push to any of those branches automatically deploys the content on that branch to the matching workspace.
+Reports and semantic models are grouped **by data source**, not by item type — each data source gets its own sub-folder under `src/`, holding both its `.SemanticModel` and its `.Report` folders together. The pipeline walks `src/` recursively, so you can add as many data-source folders as you like.
+
+Each content repo has three long-lived branches — **dev**, **test**, and **main** — that map to three Fabric workspaces. A push to any of those branches automatically deploys the content on that branch to the matching workspace. The `main` branch is treated as the production environment:
 
 ```
 push to dev  →  deploy to dev  Fabric workspace
 push to test →  deploy to test Fabric workspace
-push to prod →  deploy to prod Fabric workspace  (requires manual approval)
+push to main →  deploy to prod Fabric workspace  (requires manual approval)
 ```
 
-The central repo needs to be on `main` so content repos can reference it at `@main`. The `main` branch of this repo always contains the latest stable deployment logic.
+The template workflow maps the branch name to the environment name before deployment, so `main` triggers the `prod` GitHub Environment (protection rules, approval gate, `FABRIC_WORKSPACE_ID`), and fabric-cicd uses the `prod:` values from parameter files. The GitHub Environments themselves must still be named **`dev`**, **`test`**, and **`prod`**.
 
 ---
 
@@ -77,28 +81,35 @@ Select "All repositories" or restrict to specific repos.
 
 ### 1. Create the folder structure
 
-Power BI Desktop's **Save to PBIP format** option generates the right folder layout automatically. Export your report and semantic model in PBIP format, then organise the output like this:
+Power BI Desktop's **Save to PBIP format** option generates the right item folders automatically. Export each report and semantic model in PBIP format, then organise the output into one sub-folder per data source under `src/`:
 
 ```
-artifacts/
-  reports/
-    My-Report.Report/         ← exported by Power BI Desktop
-      definition.pbir
-      definition/
-        ...
-  semantic-models/
-    My-Model.SemanticModel/   ← exported by Power BI Desktop
+src/
+  health_and_safety/              ← one sub-folder per data source
+    Health and Safety Model.SemanticModel/   ← exported by Power BI Desktop
       definition.pbism
       definition/
         ...
-    parameter.yml             ← create this manually (see Parameter substitution)
+    Injury Analysis.Report/                  ← exported by Power BI Desktop
+      definition.pbir
+      definition/
+        ...
+    Hazards.Report/
+    Health and Safety Model.parameter.yml    ← optional (see Parameter substitution)
+  public_targets/
+    Public Targets.SemanticModel/
+    Public Targets.Report/
 ```
+
+The pipeline walks `src/` recursively and stages every `.SemanticModel` and `.Report` folder it finds, regardless of which data-source sub-folder it lives in — so the only rule is that item folders keep their `.SemanticModel` / `.Report` suffixes.
 
 > **Tip:** When saving as PBIP in Power BI Desktop, you get a `.pbip` project file alongside the item folders. You can commit the item folders (`.Report/`, `.SemanticModel/`) to the repo and ignore the `.pbip` file and the `.pbi/` cache folder — they are local Power BI Desktop artefacts and do not affect deployments.
 
+> **Note:** Item folder names must be unique across the whole of `src/`, even across different data-source folders. The pipeline flattens everything into one staging directory before deploying, so two folders with the same name would collide — the deploy fails fast with a clear message if it detects this.
+
 ### 2. Connect the report to the semantic model using `byPath`
 
-Open `artifacts/reports/My-Report.Report/definition.pbir` and make sure `datasetReference` uses the `byPath` format:
+Open `src/<data-source>/My-Report.Report/definition.pbir` and make sure `datasetReference` uses the `byPath` format:
 
 ```json
 {
@@ -115,7 +126,7 @@ Open `artifacts/reports/My-Report.Report/definition.pbir` and make sure `dataset
 **Why `byPath` and not `byConnection`?**  
 Power BI Desktop sometimes saves a `byConnection` entry with a hardcoded connection string pointing at your local dev workspace. If that gets deployed to test or prod the report will still be reading from dev. `byPath` uses a relative path instead — when the pipeline deploys, `fabric-cicd` resolves the path to whichever semantic model was just deployed in the target workspace and rewrites the connection automatically.
 
-The path `../My-Model.SemanticModel` means: go up one level from the report item folder and then into the semantic model folder. It reflects how the deployment script stages the items — it copies all `.Report` and `.SemanticModel` folders into a single flat temporary directory before deploying, so both items sit side-by-side at the same level.
+The path `../My-Model.SemanticModel` means: go up one level from the report item folder and then into the semantic model folder. This works in two places at once: in the repo the report and model are siblings inside the same data-source folder, and when the deployment script stages the items it copies all `.Report` and `.SemanticModel` folders into a single flat temporary directory — so both items still sit side-by-side at the same level. As long as your report and its model are in the same data-source folder, `../My-Model.SemanticModel` is correct.
 
 > **Watch out:** If you export your report again from Power BI Desktop it will overwrite `definition.pbir` with a new `byConnection` entry. Re-apply the `byPath` change before pushing.
 
@@ -131,11 +142,13 @@ uses: your-org/fabric-deployment-pipeline/.github/workflows/deploy.yml@main
 uses: hmpslrssn-dp/fabric-deployment-pipeline/.github/workflows/deploy.yml@main
 ```
 
-The `reports_path` and `semantic_models_path` inputs default to `artifacts/reports` and `artifacts/semantic-models` — only change them if your folder structure differs.
+The `source_path` input defaults to `src` — only change it if your top-level source folder has a different name.
 
 ### 4. Create GitHub Environments
 
 In the content repo, go to **Settings → Environments** and create three environments named exactly **`dev`**, **`test`**, and **`prod`**.
+
+> **Note:** The environments must be named `dev`, `test`, and `prod` even though the production branch is called `main`. The template workflow contains an expression that maps `main → prod` so GitHub loads the correct environment protection rules and variables.
 
 For each environment:
 - Add a variable: `FABRIC_WORKSPACE_ID` = the GUID of the matching Fabric workspace.  
@@ -149,7 +162,8 @@ Make sure the three Azure secrets (`AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZ
 ```bash
 git checkout -b dev   && git push -u origin dev
 git checkout -b test  && git push -u origin test
-git checkout -b prod  && git push -u origin prod
+# main already exists in most repos — just push to it rather than creating it
+git push -u origin main
 ```
 
 Push a change to the `dev` branch to trigger the first deployment.
@@ -158,7 +172,24 @@ Push a change to the `dev` branch to trigger the first deployment.
 
 ## Parameter substitution
 
-Use `parameter.yml` to swap values inside Semantic Model definition files depending on which environment is being deployed to. Place the file at `artifacts/semantic-models/parameter.yml`.
+Use a parameter file to swap values inside Semantic Model definition files depending on which environment is being deployed to.
+
+Because items are now grouped by data source rather than in one shared `semantic-models/` folder, each semantic model gets its **own** parameter file placed alongside it. Name it either:
+
+- `parameter.yml` — if the data-source folder has a single model, or
+- `<Model-name>.parameter.yml` — when a folder holds more than one model (the suffix keeps the filenames distinct).
+
+```
+src/
+  health_and_safety/
+    Health and Safety Model.SemanticModel/
+    Health and Safety Model.parameter.yml   ← parameters for this model
+  public_targets/
+    Public Targets.SemanticModel/
+    parameter.yml                            ← single model, plain name is fine
+```
+
+The pipeline finds every parameter file under `src/` and **merges** them into a single `parameter.yml` at the staging root before deploying (this is what `fabric-cicd` expects). Merging is just list concatenation, and every rule stays scoped to its own model — `key_value_replace` rules via `item_name`, and `find_replace` rules via the item-folder-prefixed `file_path` — so files never interfere with each other.
 
 There are two substitution strategies:
 
@@ -228,9 +259,9 @@ developer pushes to dev branch
     2. checks out this repo     →  deployment/
     3. installs Python deps from deployment/requirements.txt
     4. runs deployment/scripts/deploy.py:
-         a. copies .SemanticModel folders  ┐
-         b. copies .Report folders         ├─ into a temp staging dir
-         c. copies parameter.yml           ┘
+         a. walks src/ for .SemanticModel folders  ┐
+         b. walks src/ for .Report folders         ├─ into a temp staging dir
+         c. merges all parameter files → parameter.yml ┘
          d. deploys semantic models (with parameter substitution)
          e. deploys reports (auto-rebound to the correct semantic model)
          f. deletes staging dir

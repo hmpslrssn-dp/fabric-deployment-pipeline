@@ -35,19 +35,15 @@ on:
         required: true
         type: string
 
-      # These two inputs have defaults so content repos don't need to specify
-      # them unless their folder structure differs from the convention.
-      reports_path:
-        description: "Path to the reports folder within the content repo, relative to the repo root"
+      # This input has a default so content repos don't need to specify it
+      # unless their top-level source folder is named something other than
+      # "src". The script walks this folder recursively, picking up every
+      # .Report and .SemanticModel item from the per-data-source sub-folders.
+      source_path:
+        description: "Path to the top-level source folder within the content repo, relative to the repo root"
         required: false
         type: string
-        default: "artifacts/reports"
-
-      semantic_models_path:
-        description: "Path to the semantic models folder within the content repo, relative to the repo root"
-        required: false
-        type: string
-        default: "artifacts/semantic-models"
+        default: "src"
 
     # ── Secrets ─────────────────────────────────────────────────────────────
     # Secrets are like inputs but for sensitive values — they are masked in
@@ -141,13 +137,13 @@ jobs:
         run: pip install -r deployment/requirements.txt
 
       # ── Step 5: Run the deployment script ─────────────────────────────────
-      # The deploy script needs to know where the artifact folders are. Because
+      # The deploy script needs to know where the source folder is. Because
       # both repos were checked out into subfolders, we build the full absolute
-      # paths here and pass them as environment variables.
+      # path here and pass it as an environment variable.
       #
       # github.workspace is the absolute path to the runner's working directory,
       # e.g. /home/runner/work/fabric-deployment-pipeline/fabric-deployment-pipeline
-      # Appending /content/artifacts/reports gives the full path to the reports.
+      # Appending /content/src gives the full path to the content repo's source.
       - name: Deploy reports and semantic models
         env:
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
@@ -155,6 +151,5 @@ jobs:
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           FABRIC_WORKSPACE_ID: ${{ inputs.workspace_id }}
           ENVIRONMENT_NAME: ${{ inputs.environment_name }}
-          REPORTS_PATH: ${{ github.workspace }}/content/${{ inputs.reports_path }}
-          SEMANTIC_MODELS_PATH: ${{ github.workspace }}/content/${{ inputs.semantic_models_path }}
+          SOURCE_PATH: ${{ github.workspace }}/content/${{ inputs.source_path }}
         run: python deployment/scripts/deploy.py
