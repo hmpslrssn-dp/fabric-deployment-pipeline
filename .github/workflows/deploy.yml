@@ -26,9 +26,15 @@ on:
         type: string
 
       environment_name:
-        description: "The target environment name — must match the branch name and the Fabric workspace (dev, test, or prod)"
+        description: "The target environment name — must match the Fabric workspace (dev, qa, or prod)"
         required: true
         type: string
+
+      content_branch:
+        description: "The branch to check out from the content repo. Defaults to environment_name. Set this when your branch name differs from the environment name (e.g. the main branch targeting the prod environment)."
+        required: false
+        type: string
+        default: ""
 
       workspace_id:
         description: "The GUID of the Fabric workspace to deploy into for this environment"
@@ -83,7 +89,7 @@ jobs:
       # ── Step 1: Check out the content repo ────────────────────────────────
       # This downloads the reports, semantic models, and parameter file from
       # the calling repository onto the runner. We check out the branch that
-      # matches the target environment (dev / test / prod) so we always deploy
+      # matches the target environment (dev / qa / prod) so we always deploy
       # the right version of the content for that environment.
       #
       # path: content puts the files in a subfolder called "content" so they
@@ -94,11 +100,16 @@ jobs:
       # exactly the repo we're checking out here — it has the read access needed.
       # We don't rely on github.token directly because, inside a reusable
       # workflow, secrets must be passed in explicitly by the caller.
+      #
+      # ref uses content_branch when provided, falling back to environment_name.
+      # This allows repos where the branch name differs from the environment name
+      # (e.g. the main branch targeting the prod environment) to check out the right
+      # branch while still deploying to the correct Fabric workspace.
       - name: Check out content repo
         uses: actions/checkout@v4
         with:
           repository: ${{ inputs.content_repo }}
-          ref: ${{ inputs.environment_name }}
+          ref: ${{ inputs.content_branch || inputs.environment_name }}
           path: content
           token: ${{ secrets.GH_PAT }}
 

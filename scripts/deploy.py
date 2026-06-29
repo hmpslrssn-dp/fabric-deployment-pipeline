@@ -99,7 +99,7 @@ required_vars = [
     "AZURE_CLIENT_SECRET",    # The service principal's password / secret key
     "AZURE_TENANT_ID",        # Your organisation's Azure Active Directory tenant ID
     "FABRIC_WORKSPACE_ID",    # The GUID of the Fabric workspace we're deploying into
-    "ENVIRONMENT_NAME",       # The branch / environment name: dev, test, or prod
+    "ENVIRONMENT_NAME",       # The branch / environment name: dev, qa, or prod
     "SOURCE_PATH",            # Absolute path to the top-level source folder
 ]
 
@@ -113,7 +113,7 @@ client_id        = os.environ["AZURE_CLIENT_ID"]
 client_secret    = os.environ["AZURE_CLIENT_SECRET"]
 tenant_id        = os.environ["AZURE_TENANT_ID"]
 workspace_id     = os.environ["FABRIC_WORKSPACE_ID"]
-environment_name = os.environ["ENVIRONMENT_NAME"]   # e.g. "dev", "test", "prod"
+environment_name = os.environ["ENVIRONMENT_NAME"]   # e.g. "dev", "qa", "prod"
 source_path      = Path(os.environ["SOURCE_PATH"])
 
 
