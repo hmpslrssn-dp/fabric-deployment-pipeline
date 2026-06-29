@@ -28,15 +28,15 @@ pbi-sales-reports/                   ← example content repo
 
 Reports and semantic models are grouped **by data source**, not by item type — each data source gets its own sub-folder under `src/`, holding both its `.SemanticModel` and its `.Report` folders together. The pipeline walks `src/` recursively, so you can add as many data-source folders as you like.
 
-Each content repo has three long-lived branches — **dev**, **test**, and **main** — that map to three Fabric workspaces. A push to any of those branches automatically deploys the content on that branch to the matching workspace. The `main` branch is treated as the production environment:
+Each content repo has three long-lived branches that map to three Fabric workspaces. A push to any of those branches automatically deploys the content on that branch to the matching workspace. The `main` branch is treated as the production environment:
 
 ```
 push to dev  →  deploy to dev  Fabric workspace
-push to test →  deploy to test Fabric workspace
+push to qa   →  deploy to qa   Fabric workspace
 push to main →  deploy to prod Fabric workspace  (requires manual approval)
 ```
 
-The template workflow maps the branch name to the environment name before deployment, so `main` triggers the `prod` GitHub Environment (protection rules, approval gate, `FABRIC_WORKSPACE_ID`), and fabric-cicd uses the `prod:` values from parameter files. The GitHub Environments themselves must still be named **`dev`**, **`test`**, and **`prod`**.
+The template workflow maps the branch name to the environment name before deployment, so `main` triggers the `prod` GitHub Environment (protection rules, approval gate, `FABRIC_WORKSPACE_ID`), and fabric-cicd uses the `prod:` values from parameter files. The GitHub Environments themselves must still be named **`dev`**, **`qa`**, and **`prod`**.
 
 ---
 
@@ -45,7 +45,7 @@ The template workflow maps the branch name to the environment name before deploy
 Before setting up any content repo you need:
 
 1. **An Azure service principal** with access to your Fabric workspaces (see [Create a service principal](#1-create-an-azure-service-principal) below).
-2. **Three Fabric workspaces** — one each for dev, test, and prod — with the service principal added as a **Member** or **Admin** on each.
+2. **Three Fabric workspaces** — one each for dev, qa, and prod — with the service principal added as a **Member** or **Admin** on each.
 3. **This repo set to public** (or "Accessible from repositories in the organisation" enabled in Settings → Actions → General → Access). Content repos use `GITHUB_TOKEN` as the checkout credential and can only access this repo if it is public or explicitly shared.
 
 ---
@@ -124,7 +124,7 @@ Open `src/<data-source>/My-Report.Report/definition.pbir` and make sure `dataset
 ```
 
 **Why `byPath` and not `byConnection`?**  
-Power BI Desktop sometimes saves a `byConnection` entry with a hardcoded connection string pointing at your local dev workspace. If that gets deployed to test or prod the report will still be reading from dev. `byPath` uses a relative path instead — when the pipeline deploys, `fabric-cicd` resolves the path to whichever semantic model was just deployed in the target workspace and rewrites the connection automatically.
+Power BI Desktop sometimes saves a `byConnection` entry with a hardcoded connection string pointing at your local dev workspace. If that gets deployed to qa or prod the report will still be reading from dev. `byPath` uses a relative path instead — when the pipeline deploys, `fabric-cicd` resolves the path to whichever semantic model was just deployed in the target workspace and rewrites the connection automatically.
 
 The path `../My-Model.SemanticModel` means: go up one level from the report item folder and then into the semantic model folder. This works in two places at once: in the repo the report and model are siblings inside the same data-source folder, and when the deployment script stages the items it copies all `.Report` and `.SemanticModel` folders into a single flat temporary directory — so both items still sit side-by-side at the same level. As long as your report and its model are in the same data-source folder, `../My-Model.SemanticModel` is correct.
 
@@ -146,9 +146,9 @@ The `source_path` input defaults to `src` — only change it if your top-level s
 
 ### 4. Create GitHub Environments
 
-In the content repo, go to **Settings → Environments** and create three environments named exactly **`dev`**, **`test`**, and **`prod`**.
+In the content repo, go to **Settings → Environments** and create three environments named exactly **`dev`**, **`qa`**, and **`prod`**.
 
-> **Note:** The environments must be named `dev`, `test`, and `prod` even though the production branch is called `main`. The template workflow contains an expression that maps `main → prod` so GitHub loads the correct environment protection rules and variables.
+> **Note:** The environments must be named `dev`, `qa`, and `prod` even though the production branch is called `main`. The template workflow contains an expression that maps `main → prod` so GitHub loads the correct environment protection rules and variables.
 
 For each environment:
 - Add a variable: `FABRIC_WORKSPACE_ID` = the GUID of the matching Fabric workspace.  
@@ -160,8 +160,8 @@ Make sure the three Azure secrets (`AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZ
 ### 5. Create the branches and push
 
 ```bash
-git checkout -b dev   && git push -u origin dev
-git checkout -b test  && git push -u origin test
+git checkout -b dev && git push -u origin dev
+git checkout -b qa  && git push -u origin qa
 # main already exists in most repos — just push to it rather than creating it
 git push -u origin main
 ```
@@ -202,7 +202,7 @@ key_value_replace:
   - find_key: "$.connectionDetails.server"
     replace_value:
       dev:  "dev-sql.database.windows.net"
-      test: "test-sql.database.windows.net"
+      qa:   "qa-sql.database.windows.net"
       prod: "prod-sql.database.windows.net"
 ```
 
@@ -213,7 +213,7 @@ key_value_replace:
   - find_key: "$.connectionDetails.database"
     replace_value:
       dev:  "dev_sales_db"
-      test: "test_sales_db"
+      qa:   "qa_sales_db"
       prod: "prod_sales_db"
     item_name: "My-Model"
 ```
@@ -226,7 +226,7 @@ Plain text search-and-replace across an entire file. Use this only when the valu
 find_replace:
   - find_value: "dev-value-to-replace"
     replace_value:
-      test: "test-replacement-value"
+      qa:   "qa-replacement-value"
       prod: "prod-replacement-value"
     file_path: "My-Model.SemanticModel/definition/tables/my_parameter.tmdl"
 ```
@@ -239,7 +239,7 @@ My-Model.SemanticModel/definition/tables/my_parameter.tmdl
 item folder name — required prefix
 ```
 
-**Tip:** If you only need a value to change in test and prod but not in dev, you can omit the `dev` key entirely. The dev value is whatever is committed to the `dev` branch — the pipeline only substitutes it when deploying to test or prod.
+**Tip:** If you only need a value to change in qa and prod but not in dev, you can omit the `dev` key entirely. The dev value is whatever is committed to the `dev` branch — the pipeline only substitutes it when deploying to qa or prod.
 
 ---
 
