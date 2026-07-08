@@ -183,8 +183,13 @@ def find_item_folders(root: Path):
     A deployable item folder is one whose name ends in ".SemanticModel" or
     ".Report". We prune the walk so we never descend INTO an item folder — its
     internal definition/ sub-folders are part of the item, not separate items.
+
+    We also prune "archive" when it sits directly under `root` (e.g.
+    src/archive), so items staged there for safekeeping are never deployed.
     """
     for current, dirs, _files in os.walk(root):
+        if Path(current) == root and "archive" in dirs:
+            dirs.remove("archive")
         matched = []
         for d in dirs:
             if d.endswith(".SemanticModel"):
@@ -205,8 +210,13 @@ def find_parameter_files(root: Path):
     suffixed form lets a single data-source folder hold one parameter file per
     semantic model. We skip anything inside an item folder so a stray file that
     happens to live within a model's definition is never picked up.
+
+    We also prune "archive" when it sits directly under `root` (e.g.
+    src/archive), matching find_item_folders.
     """
     for current, dirs, files in os.walk(root):
+        if Path(current) == root and "archive" in dirs:
+            dirs.remove("archive")
         dirs[:] = [
             d for d in dirs
             if not (d.endswith(".SemanticModel") or d.endswith(".Report"))
