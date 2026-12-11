@@ -41,6 +41,18 @@ on:
         required: true
         type: string
 
+      # Optional. The GUID of the content repo's DEV workspace. Thin reports
+      # (byConnection) are built against the model in dev; the deploy script
+      # uses this ID to confirm which model each one really uses before
+      # rebinding it to the target environment's model. Pass the same value
+      # for every environment. Leave it out and byConnection reports are
+      # deployed unchanged (with a warning in the log).
+      dev_workspace_id:
+        description: "The GUID of the content repo's dev Fabric workspace, used to verify and rebind byConnection reports"
+        required: false
+        type: string
+        default: ""
+
       # This input has a default so content repos don't need to specify it
       # unless their top-level source folder is named something other than
       # "src". The script walks this folder recursively, picking up every
@@ -161,6 +173,7 @@ jobs:
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           FABRIC_WORKSPACE_ID: ${{ inputs.workspace_id }}
+          DEV_WORKSPACE_ID: ${{ inputs.dev_workspace_id }}
           ENVIRONMENT_NAME: ${{ inputs.environment_name }}
           SOURCE_PATH: ${{ github.workspace }}/content/${{ inputs.source_path }}
         run: python deployment/scripts/deploy.py

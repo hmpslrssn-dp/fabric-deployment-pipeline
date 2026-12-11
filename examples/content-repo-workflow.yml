@@ -4,30 +4,47 @@
 # TEMPLATE — copy this file into your content repository at:
 #   .github/workflows/deploy.yml
 #
-# This is the workflow that lives in each Power BI content repository (e.g.
-# sales-reports, finance-reports). It is intentionally thin — it contains no
-# deployment logic itself. All it does is:
-#   1. Wait for an approval if deploying to a protected environment (prod)
-#   2. Call the reusable deployment workflow in the central repo
-#
-# This means if the deployment process ever needs to change, you only update
-# the central repo — all content repos pick up the change automatically.
+# This workflow automatically detects which site folders changed in a push and
+# deploys only those folders to their mapped Fabric workspaces. Each site folder
+# maps to its own set of dev/qa/prod workspace GUIDs, defined in a
+# workspace-mapping.json file at the root of the content repo.
 #
 # THINGS TO UPDATE BEFORE USING THIS TEMPLATE
 # --------------------------------------------
 # Everything below is configured on the CONTENT repo (the one this file is
-# copied into) — NOT the central fabric-deployment-pipeline repo. The workspace
-# IDs live with the content, so each content repo owns its own environments.
+# copied into) — NOT the central fabric-deployment-pipeline repo.
 #
-# 1. Replace "your-org" with your actual GitHub organisation name throughout
-# 2. In THIS content repo, go to Settings → Environments and:
+# 1. Replace "your-org" with your actual GitHub organisation name in the uses: line
+# 2. Create workspace-mapping.json in the root of this repo (see
+#    examples/workspace-mapping.json in the central repo for the format)
+# 3. In THIS content repo, go to Settings → Environments and:
 #      - Create environments named "dev", "qa", and "prod"
 #      - On the "prod" environment, add a required reviewer for the approval gate
-#      - On each environment, add a variable: FABRIC_WORKSPACE_ID = <workspace GUID>
-# 3. Store the following secrets at the organisation or content-repo level:
+#      - No FABRIC_WORKSPACE_ID variable needed — workspace IDs live in
+#        workspace-mapping.json alongside the content
+# 4. Store the following secrets at the organisation or content-repo level:
 #      - AZURE_CLIENT_ID      (service principal app ID)
 #      - AZURE_CLIENT_SECRET  (service principal secret)
 #      - AZURE_TENANT_ID      (your Azure AD tenant ID)
+#      - GH_APP_ID            (GitHub App ID for central repo checkout)
+#      - GH_APP_PRIVATE_KEY   (GitHub App private key for central repo checkout)
+#
+# FOLDER STRUCTURE
+# ----------------
+# Organise content by site under src/, with each site folder containing its
+# own semantic models and reports:
+#
+#   src/
+#     site_a/
+#       My Model.SemanticModel/
+#       My Report.Report/
+#     site_b/
+#       My Model.SemanticModel/
+#       My Report.Report/
+#
+# Each top-level src/ subfolder must have an entry in workspace-mapping.json.
+# Folders not in the mapping are skipped with a log message — they will not
+# cause the workflow to fail.
 #
 # BRANCH NAMING
 # -------------
@@ -39,8 +56,6 @@
 #   qa   branch → "qa"   environment  → qa   parameter.yml values
 #   main branch → "prod" environment  → prod parameter.yml values
 # The GitHub Environments in Settings must be named "dev", "qa", and "prod".
-# If you want to use "prod" as the branch name instead of "main", change the
-# trigger branches below and remove the mapping expression.
 # =============================================================================
 
 name: Deploy to Fabric Workspace
@@ -59,96 +74,149 @@ on:
 jobs:
 
   # ── Job 1: Approval gate ───────────────────────────────────────────────────
-  # This job exists purely to enforce the environment protection rules you've
-  # configured in GitHub Settings → Environments. It doesn't do any real work —
-  # just prints a confirmation message once approved.
+  # This job exists purely to enforce the environment protection rules configured
+  # in GitHub Settings → Environments. For dev and qa it passes immediately.
+  # For prod (triggered by a push to main) it pauses and waits for a manual
+  # approval from the configured reviewer before allowing deployments to proceed.
   #
   # WHY A SEPARATE JOB?
   # GitHub Actions does not allow the "environment:" keyword on a job that calls
-  # a reusable workflow (uses:). Using a separate gate job is the standard
-  # workaround — the gate enforces the approval, and only once it passes does
-  # the deploy job start.
-  #
-  # For dev and qa the gate will pass immediately (no reviewer configured).
-  # For prod (triggered by a push to main) it will pause and wait for a manual
-  # approval from the configured reviewer before allowing the deployment to proceed.
+  # a reusable workflow (uses:). A separate gate job is the standard workaround.
   gate:
     name: Await approval for ${{ github.ref_name }}
     runs-on: ubuntu-latest
-
-    # environment: ties this job to the GitHub Environment matching the logical
-    # environment name (not the branch name). The expression maps the "main"
-    # branch to the "prod" GitHub Environment so protection rules and the
-    # FABRIC_WORKSPACE_ID variable are read from the right environment.
     environment: ${{ github.ref_name == 'main' && 'prod' || github.ref_name }}
-
-    # outputs: exposes values from this job so the deploy job can read them.
-    # Environment-level variables (vars.*) are only accessible in jobs that have
-    # "environment:" set. The deploy job uses "uses:" for the reusable workflow
-    # and cannot also use "environment:" — GitHub doesn't allow both on the same
-    # job. The solution is to read FABRIC_WORKSPACE_ID here and pass it as an
-    # output so the deploy job can consume it via needs.gate.outputs.workspace_id.
-    # env_name carries the mapped name ("prod" for main) to the deploy job.
     outputs:
-      workspace_id: ${{ vars.FABRIC_WORKSPACE_ID }}
       env_name: ${{ github.ref_name == 'main' && 'prod' || github.ref_name }}
-
     steps:
       - name: Approved
         run: echo "Deployment to ${{ github.ref_name == 'main' && 'prod' || github.ref_name }} approved — proceeding."
 
 
-  # ── Job 2: Deploy ──────────────────────────────────────────────────────────
-  # This job calls the reusable deployment workflow in the central repo.
-  # It only runs after the gate job above has completed successfully (and been
-  # approved, in the case of prod).
-  deploy:
-    name: Deploy to ${{ github.ref_name }}
-    needs: gate   # wait for the approval gate to pass before starting
+  # ── Job 2: Detect changed folders ─────────────────────────────────────────
+  # Compares the pushed commits against the previous state to find which
+  # top-level src/ subfolders contain changed files. Cross-references those
+  # folders against workspace-mapping.json to build a deployment matrix —
+  # only folders that both changed AND have a mapping entry are deployed.
+  #
+  # On the first push to a new branch (no previous commit to diff against),
+  # all folders in workspace-mapping.json are deployed.
+  detect-changes:
+    name: Detect changed site folders
+    needs: gate
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.build-matrix.outputs.matrix }}
+      has-changes: ${{ steps.build-matrix.outputs.has-changes }}
+    steps:
+      - name: Check out content repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # full history needed to diff against before_sha
 
-    # "uses:" delegates this job entirely to the reusable workflow in the
-    # central repo. The path format is: org/repo/.github/workflows/file.yml@ref
-    # @main means we always use the latest version on the main branch of the
-    # central repo — so deployment improvements are picked up automatically.
+      - name: Build deployment matrix
+        id: build-matrix
+        env:
+          ENVIRONMENT_NAME: ${{ needs.gate.outputs.env_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          python3 << 'EOF'
+          import json, subprocess, os, sys
+
+          env         = os.environ['ENVIRONMENT_NAME']
+          before_sha  = os.environ.get('BEFORE_SHA', '').strip()
+          new_branch  = (
+              not before_sha or
+              before_sha == '0000000000000000000000000000000000000000'
+          )
+
+          if new_branch:
+              # First push to this branch — treat all tracked src/ files as changed
+              # so every mapped folder is included in the initial deployment.
+              print("New branch detected — deploying all mapped folders.")
+              result = subprocess.run(
+                  ['git', 'ls-files', 'src/'],
+                  capture_output=True, text=True
+              )
+          else:
+              result = subprocess.run(
+                  ['git', 'diff', '--name-only', before_sha, 'HEAD'],
+                  capture_output=True, text=True
+              )
+              if result.returncode != 0:
+                  print(f"ERROR: git diff failed: {result.stderr}")
+                  sys.exit(1)
+
+          changed_files = [f for f in result.stdout.strip().split('\n') if f]
+
+          # Find unique top-level src/ subfolders that contain changed files
+          changed_folders = set()
+          for f in changed_files:
+              parts = f.split('/')
+              if len(parts) >= 2 and parts[0] == 'src':
+                  changed_folders.add(f'src/{parts[1]}')
+
+          # Load workspace mapping from the root of the content repo
+          try:
+              with open('workspace-mapping.json') as f:
+                  mapping = json.load(f)
+          except FileNotFoundError:
+              print("ERROR: workspace-mapping.json not found in repo root.")
+              print("Create it using examples/workspace-mapping.json from the central repo.")
+              sys.exit(1)
+
+          # Build matrix — only folders that changed AND are in the mapping
+          matrix_include = []
+          for folder in sorted(changed_folders):
+              if folder not in mapping:
+                  print(f"  Skipping '{folder}' — not in workspace-mapping.json")
+                  continue
+              if env not in mapping[folder]:
+                  print(f"  Skipping '{folder}' — no workspace ID for environment '{env}'")
+                  continue
+              matrix_include.append({
+                  'folder': folder,
+                  'workspace_id': mapping[folder][env]
+              })
+              print(f"  Queued:  {folder} → workspace {mapping[folder][env]}")
+
+          has_changes = 'true' if matrix_include else 'false'
+          if not matrix_include:
+              print("No mapped folders changed — nothing to deploy.")
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write(f'matrix={json.dumps({"include": matrix_include})}\n')
+              out.write(f'has-changes={has_changes}\n')
+          EOF
+
+
+  # ── Job 3: Deploy ──────────────────────────────────────────────────────────
+  # Runs once per changed folder, in parallel. Each instance calls the central
+  # reusable workflow with the folder's source path and its mapped workspace ID.
+  #
+  # fail-fast: false means a failure in one site does not cancel the others —
+  # each site deployment is independent.
+  deploy:
+    name: Deploy ${{ matrix.folder }}
+    needs: [gate, detect-changes]
+    if: needs.detect-changes.outputs.has-changes == 'true'
+
+    strategy:
+      matrix: ${{ fromJson(needs.detect-changes.outputs.matrix) }}
+      fail-fast: false
+
     uses: your-org/fabric-deployment-pipeline/.github/workflows/deploy.yml@main
 
-    # ── Inputs ────────────────────────────────────────────────────────────
-    # These are the values passed to the reusable workflow. They tell it which
-    # repo to deploy from, which environment to target, and where to find the
-    # artifact folders within this repo.
     with:
-      # github.repository is a built-in variable that resolves to this repo's
-      # full name (e.g. "your-org/sales-reports") at runtime — no hardcoding needed.
       content_repo: ${{ github.repository }}
-
-      # The mapped environment name (main → prod). Passing it here tells the
-      # central workflow which environment to deploy to and which
-      # parameter.yml values to use (dev / qa / prod keys).
       environment_name: ${{ needs.gate.outputs.env_name }}
-
-      # The actual branch name that triggered this workflow. The central workflow
-      # uses this to check out the right branch from the content repo — important
-      # when the branch name differs from the environment name (e.g. main → prod).
       content_branch: ${{ github.ref_name }}
+      workspace_id: ${{ matrix.workspace_id }}
+      source_path: ${{ matrix.folder }}
 
-      # Read from the gate job's output rather than vars.FABRIC_WORKSPACE_ID
-      # directly, because environment-level variables are not accessible in
-      # jobs that use a reusable workflow.
-      workspace_id: ${{ needs.gate.outputs.workspace_id }}
-
-      # This path is relative to the root of this content repo. Only specify it
-      # if your top-level source folder is named something other than the
-      # default ("src"). Otherwise you can delete this line.
-      source_path: "src"
-
-    # ── Secrets ───────────────────────────────────────────────────────────
-    # Secrets are passed explicitly rather than using "secrets: inherit" so
-    # that we can pass GITHUB_TOKEN as GH_PAT. Every repo automatically gets
-    # a GITHUB_TOKEN from GitHub Actions that has read/write access to itself
-    # — by passing it as GH_PAT we give the central workflow what it needs to
-    # check out this repo, without requiring a separately managed PAT.
     secrets:
       AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
       AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
       AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
-      GH_PAT: ${{ secrets.GITHUB_TOKEN }}
+      GH_APP_ID: ${{ secrets.GH_APP_ID }}
+      GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}

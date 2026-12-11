@@ -145,13 +145,21 @@ For every other report, connect live to the model in the **dev** workspace: in P
 
 This is a thin report: you can't change the model, and **measures you create are report-level measures saved in the report**. Report developers need access to the dev workspace (at least Build permission on the model), and a model must be deployed to dev before anyone can build `byConnection` reports on it.
 
-**How the pipeline deploys `byConnection` reports.** Deployed as they are, these reports would keep pointing at the dev model in qa and prod. While staging, the deploy script reads the model name from `initial catalog=` and looks for a semantic model with that name in the repo (it compares against the `displayName` in each model's `.platform` file, ignoring case). If it finds one, it rewrites the **staged copy** of `definition.pbir` to a `byPath` reference to that model, and `fabric-cicd` then points the report at the model in the target workspace. The files in your repo are never changed, so local development keeps working. The log shows each one:
+**How the pipeline deploys `byConnection` reports.** Deployed as they are, these reports would keep pointing at the dev model in qa and prod. While staging, the deploy script rewrites the **staged copy** of `definition.pbir` to a `byPath` reference to the right model, and `fabric-cicd` then points the report at that model in the target workspace. The files in your repo are never changed, so local development keeps working.
+
+A report is only rewritten when the script can prove which model it uses. Matching on the model name alone isn't safe, because two workspaces can each have a model called `Sales`. So the script checks the model's **ID**:
+
+1. It reads the model ID from the report's connection string (`semanticmodelid=...`).
+2. It asks the Fabric API which semantic models are in this repo's **dev** workspace (`DEV_FABRIC_WORKSPACE_ID`, see [step 4](#4-create-github-environments)), using the same service principal as the deployment.
+3. If the ID belongs to a dev model with the same name as a semantic model in the repo (the `displayName` in its `.platform` file, ignoring case), the report is rebound to that model.
+
+The log shows each one:
 
 ```
   Rebound report: sales/Sales Overview.Report → sales/Sales.SemanticModel
 ```
 
-If the model is **not** in the repo (for example a shared model owned by another team), the report is deployed unchanged and the log shows a `WARNING`. That report will keep pointing at whichever model it was built against in every environment.
+Every other `byConnection` report is deployed unchanged and the log shows a `WARNING` saying why. That covers a report connected to a model in another workspace, one whose dev model isn't in this repo, and one whose connection has no model ID. Such a report keeps pointing at whichever model it was built against, in every environment. If `DEV_FABRIC_WORKSPACE_ID` isn't set, no `byConnection` reports are rebound. If the dev workspace can't be read, the deployment stops instead of guessing.
 
 ### 3. Add the workflow file
 
@@ -177,6 +185,16 @@ For each environment:
 - Add a variable: `FABRIC_WORKSPACE_ID` = the GUID of the matching Fabric workspace.  
   (Find the workspace GUID in the Fabric URL: `app.powerbi.com/groups/<GUID>/...`)
 - On **prod** only: add a required reviewer under **Protection rules → Required reviewers**. This pauses the deployment and waits for a manual sign-off before proceeding.
+
+If you use thin (`byConnection`) reports, also add a **repository** variable (not an environment variable) under **Settings → Secrets and variables → Actions → Variables**: `DEV_FABRIC_WORKSPACE_ID` = the GUID of the **dev** workspace. It has to be a repository variable so that qa and prod deployments can read it too. Then pass it to the reusable workflow in your content repo's workflow, next to `workspace_id`:
+
+```yaml
+    with:
+      workspace_id: ${{ needs.gate.outputs.workspace_id }}
+      dev_workspace_id: ${{ vars.DEV_FABRIC_WORKSPACE_ID }}
+```
+
+The service principal needs at least **Viewer** access to the dev workspace. It already has more than that if it deploys there.
 
 Make sure the three Azure secrets (`AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `AZURE_TENANT_ID`) are accessible from this repo — either inherited from the org or added directly under **Settings → Secrets and variables → Actions**.
 
@@ -332,7 +350,14 @@ Folders are created for sub-folders *between* `source_path` and the item. If a c
 This means `definition.pbir` uses `byPath` but the report's workspace instance can't find the semantic model. It usually means the `byPath` path is wrong. Check that the path in `definition.pbir` is `../My-Model.SemanticModel` (one level up, then the model folder name). The `..` navigates from inside the report item folder up to the folder that contains the model folder, so the report and model must sit in the same folder (or the path must point to wherever the model really is).
 
 **`The report is still pointing at the wrong workspace after deployment`**  
-Check the deploy log for a `WARNING: report '...' uses byConnection to model '...'` line. It means the model name in the report's connection string (`initial catalog=`) didn't match any semantic model in the repo, usually because the model was renamed or the report was built against a different model. Reconnect the report to the right model in Desktop, or fix the name, and push again.
+Check the deploy log for a `WARNING` about that report. It says why the report was not rebound:
+- *DEV_WORKSPACE_ID is not set*: add the `DEV_FABRIC_WORKSPACE_ID` repository variable and pass it as `dev_workspace_id` (see [step 4](#4-create-github-environments)).
+- *not in the dev workspace*: the report is connected to a model in a different workspace. Reconnect it in Desktop to the model in this repo's dev workspace and push again.
+- *which is not in this repo*: the dev model the report uses has no matching semantic model folder in the repo, usually because one of them was renamed.
+- *has no semantic model ID*: reconnect the report in a current version of Power BI Desktop and save it again.
+
+**`could not list semantic models in the dev workspace`**  
+The service principal can't read the dev workspace. Check that `DEV_FABRIC_WORKSPACE_ID` is the right GUID and that the service principal has at least Viewer access to that workspace.
 
 ---
 
