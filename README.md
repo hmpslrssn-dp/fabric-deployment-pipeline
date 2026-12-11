@@ -107,9 +107,13 @@ The pipeline walks `src/` recursively and stages every `.SemanticModel` and `.Re
 
 > **Note:** Item folder names must be unique across the whole of `src/`, even across different data-source folders. Fabric requires item names to be unique per item type within a workspace regardless of folder, so the deploy fails fast with a clear message if it finds two items with the same folder name.
 
-### 2. Connect the report to the semantic model using `byPath`
+### 2. Connect reports to their semantic model
 
-Open `src/<data-source>/My-Report.Report/definition.pbir` and make sure `datasetReference` uses the `byPath` format:
+The pipeline supports two ways for a report to reference its model, and you can mix them in the same repo. Each semantic model should have **one `byPath` report** for model work. All other reports can be **`byConnection`** (thin) reports.
+
+#### `byPath`: the model's own report, used for model work
+
+This is the report Power BI Desktop creates next to the model when you save a `.pbix` as a Power BI project. Its `definition.pbir` points at the model folder by relative path:
 
 ```json
 {
@@ -123,12 +127,31 @@ Open `src/<data-source>/My-Report.Report/definition.pbir` and make sure `dataset
 }
 ```
 
-**Why `byPath` and not `byConnection`?**  
-Power BI Desktop sometimes saves a `byConnection` entry with a hardcoded connection string pointing at your local dev workspace. If that gets deployed to qa or prod the report will still be reading from dev. `byPath` uses a relative path instead — when the pipeline deploys, `fabric-cicd` resolves the path to whichever semantic model was just deployed in the target workspace and rewrites the connection automatically.
+Opening this report's `.pbip` in Desktop loads the model too, so you can edit Power Query, relationships and measures. **Anything you add here is saved into the semantic model**, which is what you want for model work and not what you want for report work.
 
-The path `../My-Model.SemanticModel` means: go up one level from the report item folder and then into the semantic model folder. The deployment script stages items at the same relative path they have in the repo, so the path is resolved exactly as it is on disk. If the report and its model are in the same data-source folder, `../My-Model.SemanticModel` is correct. If they are in different folders, use the real relative path (e.g. `../../models/My-Model.SemanticModel`).
+The path `../My-Model.SemanticModel` means: go up one level from the report item folder and then into the semantic model folder. The deployment script stages items at the same relative path they have in the repo, so the path is resolved exactly as it is on disk.
 
-> **Watch out:** If you export your report again from Power BI Desktop it will overwrite `definition.pbir` with a new `byConnection` entry. Re-apply the `byPath` change before pushing.
+#### `byConnection`: thin reports, used for report work
+
+For every other report, connect live to the model in the **dev** workspace: in Power BI Desktop choose **Get data → Power BI semantic models**, pick the model, build the report, and save it as a Power BI project into the data-source folder. Desktop writes a `byConnection` reference:
+
+```json
+"datasetReference": {
+  "byConnection": {
+    "connectionString": "Data Source=\"powerbi://api.powerbi.com/v1.0/myorg/Sales Dev\";initial catalog=Sales;integrated security=ClaimsToken;semanticmodelid=..."
+  }
+}
+```
+
+This is a thin report: you can't change the model, and **measures you create are report-level measures saved in the report**. Report developers need access to the dev workspace (at least Build permission on the model), and a model must be deployed to dev before anyone can build `byConnection` reports on it.
+
+**How the pipeline deploys `byConnection` reports.** Deployed as they are, these reports would keep pointing at the dev model in qa and prod. While staging, the deploy script reads the model name from `initial catalog=` and looks for a semantic model with that name in the repo (it compares against the `displayName` in each model's `.platform` file, ignoring case). If it finds one, it rewrites the **staged copy** of `definition.pbir` to a `byPath` reference to that model, and `fabric-cicd` then points the report at the model in the target workspace. The files in your repo are never changed, so local development keeps working. The log shows each one:
+
+```
+  Rebound report: sales/Sales Overview.Report → sales/Sales.SemanticModel
+```
+
+If the model is **not** in the repo (for example a shared model owned by another team), the report is deployed unchanged and the log shows a `WARNING`. That report will keep pointing at whichever model it was built against in every environment.
 
 ### 3. Add the workflow file
 
@@ -263,7 +286,8 @@ developer pushes to dev branch
          b. walks src/ for .Report folders         ├ keeping each item's
          c. merges all parameter files → parameter.yml ┘ relative folder path
          d. deploys semantic models (with parameter substitution)
-         e. deploys reports (auto-rebound to the correct semantic model)
+         e. deploys reports (byConnection reports are first rewritten to
+            byPath, then all are rebound to the correct semantic model)
          f. deletes staging dir
 ```
 
@@ -308,7 +332,7 @@ Folders are created for sub-folders *between* `source_path` and the item. If a c
 This means `definition.pbir` uses `byPath` but the report's workspace instance can't find the semantic model. It usually means the `byPath` path is wrong. Check that the path in `definition.pbir` is `../My-Model.SemanticModel` (one level up, then the model folder name). The `..` navigates from inside the report item folder up to the folder that contains the model folder, so the report and model must sit in the same folder (or the path must point to wherever the model really is).
 
 **`The report is still pointing at the wrong workspace after deployment`**  
-Open `definition.pbir` and confirm it uses `byPath`, not `byConnection`. Power BI Desktop may have overwritten it with a hardcoded `byConnection` string the last time you saved the report — re-apply the `byPath` change and push again.
+Check the deploy log for a `WARNING: report '...' uses byConnection to model '...'` line. It means the model name in the report's connection string (`initial catalog=`) didn't match any semantic model in the repo, usually because the model was renamed or the report was built against a different model. Reconnect the report to the right model in Desktop, or fix the name, and push again.
 
 ---
 

@@ -59,7 +59,9 @@
 # Items sitting directly in the source folder land in the workspace root.
 # =============================================================================
 
+import json
 import os
+import re
 import sys
 import shutil
 import tempfile
@@ -259,6 +261,97 @@ def remap_file_paths(rules, staged_item_paths):
             rule["file_path"] = [fix(x) for x in fp] if isinstance(fp, list) else fix(fp)
 
 
+def item_display_name(item_dir: Path) -> str:
+    """Return the Fabric display name of an item folder.
+
+    fabric-cicd names the deployed item after `metadata.displayName` in the
+    item's .platform file, which normally matches the folder name minus its
+    ".SemanticModel" / ".Report" suffix. We read .platform when it is there
+    and fall back to the folder name otherwise.
+    """
+    platform_file = item_dir / ".platform"
+    if platform_file.is_file():
+        try:
+            with open(platform_file, "r", encoding="utf-8-sig") as fh:
+                name = json.load(fh).get("metadata", {}).get("displayName")
+            if name:
+                return name
+        except (OSError, ValueError):
+            pass
+    return item_dir.name.rsplit(".", 1)[0]
+
+
+def connection_catalog(connection_string: str):
+    """Pull the model name out of a byConnection connection string.
+
+    Power BI Desktop writes strings like:
+      Data Source="powerbi://.../Sales Dev";initial catalog=Sales;...;semanticmodelid=...
+    The `initial catalog` value is the semantic model's name. It may be quoted
+    if it contains special characters. Returns None if it is not present.
+    """
+    match = re.search(r'initial catalog\s*=\s*("([^"]*)"|[^;]*)',
+                      connection_string or "", re.IGNORECASE)
+    if not match:
+        return None
+    name = match.group(2) if match.group(2) is not None else match.group(1)
+    return name.strip() or None
+
+
+def rebind_byconnection_reports(staging_root: Path, staged_item_paths):
+    """Turn staged byConnection reports into byPath reports.
+
+    Report developers commit reports with a live "byConnection" reference to
+    the semantic model in the DEV workspace, so they can work on thin reports
+    locally (report-level measures stay in the report). Deployed as-is, those
+    reports would keep pointing at the dev model in every environment.
+
+    For each staged report whose byConnection names a semantic model that is
+    also being deployed, we rewrite the STAGED copy of definition.pbir to a
+    byPath reference to that model. fabric-cicd then rebinds it to the model
+    in the target workspace, exactly as it does for byPath reports. The files
+    in the content repo are never changed.
+
+    Reports whose model is not in the repo (e.g. a shared model owned by
+    another team) are left untouched, with a warning.
+    """
+    models_by_name = {}   # lower-cased display name -> staged model folder
+    for rel in staged_item_paths.values():
+        if rel.endswith(".SemanticModel"):
+            model_dir = staging_root / rel
+            models_by_name[item_display_name(model_dir).casefold()] = model_dir
+
+    for rel in staged_item_paths.values():
+        if not rel.endswith(".Report"):
+            continue
+        report_dir = staging_root / rel
+        pbir_file = report_dir / "definition.pbir"
+        if not pbir_file.is_file():
+            continue
+        with open(pbir_file, "r", encoding="utf-8-sig") as fh:
+            pbir = json.load(fh)
+
+        by_connection = (pbir.get("datasetReference") or {}).get("byConnection")
+        if not by_connection:
+            continue   # byPath (or no reference) — fabric-cicd handles it
+
+        catalog = connection_catalog(by_connection.get("connectionString"))
+        model_dir = models_by_name.get(catalog.casefold()) if catalog else None
+        if model_dir is None:
+            print(f"  WARNING: report '{rel}' uses byConnection to model "
+                  f"'{catalog or 'unknown'}', which is not in this repo. "
+                  "It will be deployed unchanged and keep pointing at that model.")
+            continue
+
+        # Relative path from the report folder to the model folder, as
+        # Desktop would write it for a byPath report (e.g. ../Sales.SemanticModel).
+        model_rel = Path(os.path.relpath(model_dir, report_dir)).as_posix()
+        pbir["datasetReference"] = {"byPath": {"path": model_rel}}
+        with open(pbir_file, "w", encoding="utf-8") as fh:
+            json.dump(pbir, fh, indent=2)
+        print(f"  Rebound report: {rel} → "
+              f"{model_dir.relative_to(staging_root).as_posix()}")
+
+
 staging_dir = tempfile.mkdtemp(prefix="fabric_deploy_")
 
 try:
@@ -294,6 +387,13 @@ try:
         kind = "semantic model" if suffix == ".SemanticModel" else "report"
         (models_copied if suffix == ".SemanticModel" else reports_copied).append(item_path.name)
         print(f"  Staged {kind}: {rel_path.as_posix()}")
+
+    # ── Rebind byConnection reports to the models being deployed ──────────
+    # Reports built locally as thin reports carry a byConnection reference to
+    # the dev workspace's model. Rewrite the staged copies to byPath so
+    # fabric-cicd points them at the model in the target workspace. Must run
+    # after every item is staged, so all models are known.
+    rebind_byconnection_reports(Path(staging_dir), staged_item_paths)
 
     # ── Merge parameter files into a single parameter.yml ──────────────────
     # fabric-cicd always looks for one parameter.yml at the root of
@@ -379,6 +479,8 @@ try:
     # find and resolve the "byPath" reference in definition.pbir, look up
     # the semantic model that was just deployed, and automatically rewrite
     # the connection to point at that model's ID in the target workspace.
+    # Reports committed with byConnection reach this point as byPath too,
+    # because rebind_byconnection_reports() rewrote their staged copies.
 
     print(f"\nDeploying Reports to workspace {workspace_id}...")
 
