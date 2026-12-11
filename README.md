@@ -26,7 +26,7 @@ pbi-sales-reports/                   ← example content repo
       finance-report.Report/
 ```
 
-Reports and semantic models are grouped **by data source**, not by item type — each data source gets its own sub-folder under `src/`, holding both its `.SemanticModel` and its `.Report` folders together. The pipeline walks `src/` recursively, so you can add as many data-source folders as you like.
+Reports and semantic models are grouped **by data source**, not by item type — each data source gets its own sub-folder under `src/`, holding both its `.SemanticModel` and its `.Report` folders together. The pipeline walks `src/` recursively, so you can add as many data-source folders as you like. **The folder structure is preserved on deployment:** each sub-folder under the source folder becomes a folder in the Fabric workspace (see [Workspace folders](#workspace-folders)).
 
 Each content repo has three long-lived branches that map to three Fabric workspaces. A push to any of those branches automatically deploys the content on that branch to the matching workspace. The `main` branch is treated as the production environment:
 
@@ -101,11 +101,11 @@ src/
     Public Targets.Report/
 ```
 
-The pipeline walks `src/` recursively and stages every `.SemanticModel` and `.Report` folder it finds, regardless of which data-source sub-folder it lives in — so the only rule is that item folders keep their `.SemanticModel` / `.Report` suffixes.
+The pipeline walks `src/` recursively and stages every `.SemanticModel` and `.Report` folder it finds, at the same relative path it has in the repo — so the only rule is that item folders keep their `.SemanticModel` / `.Report` suffixes.
 
 > **Tip:** When saving as PBIP in Power BI Desktop, you get a `.pbip` project file alongside the item folders. You can commit the item folders (`.Report/`, `.SemanticModel/`) to the repo and ignore the `.pbip` file and the `.pbi/` cache folder — they are local Power BI Desktop artefacts and do not affect deployments.
 
-> **Note:** Item folder names must be unique across the whole of `src/`, even across different data-source folders. The pipeline flattens everything into one staging directory before deploying, so two folders with the same name would collide — the deploy fails fast with a clear message if it detects this.
+> **Note:** Item folder names must be unique across the whole of `src/`, even across different data-source folders. Fabric requires item names to be unique per item type within a workspace regardless of folder, so the deploy fails fast with a clear message if it finds two items with the same folder name.
 
 ### 2. Connect the report to the semantic model using `byPath`
 
@@ -126,7 +126,7 @@ Open `src/<data-source>/My-Report.Report/definition.pbir` and make sure `dataset
 **Why `byPath` and not `byConnection`?**  
 Power BI Desktop sometimes saves a `byConnection` entry with a hardcoded connection string pointing at your local dev workspace. If that gets deployed to qa or prod the report will still be reading from dev. `byPath` uses a relative path instead — when the pipeline deploys, `fabric-cicd` resolves the path to whichever semantic model was just deployed in the target workspace and rewrites the connection automatically.
 
-The path `../My-Model.SemanticModel` means: go up one level from the report item folder and then into the semantic model folder. This works in two places at once: in the repo the report and model are siblings inside the same data-source folder, and when the deployment script stages the items it copies all `.Report` and `.SemanticModel` folders into a single flat temporary directory — so both items still sit side-by-side at the same level. As long as your report and its model are in the same data-source folder, `../My-Model.SemanticModel` is correct.
+The path `../My-Model.SemanticModel` means: go up one level from the report item folder and then into the semantic model folder. The deployment script stages items at the same relative path they have in the repo, so the path is resolved exactly as it is on disk. If the report and its model are in the same data-source folder, `../My-Model.SemanticModel` is correct. If they are in different folders, use the real relative path (e.g. `../../models/My-Model.SemanticModel`).
 
 > **Watch out:** If you export your report again from Power BI Desktop it will overwrite `definition.pbir` with a new `byConnection` entry. Re-apply the `byPath` change before pushing.
 
@@ -231,7 +231,7 @@ find_replace:
     file_path: "My-Model.SemanticModel/definition/tables/my_parameter.tmdl"
 ```
 
-**Important:** `file_path` is relative to the deployment staging directory root (not to the item folder). Always prefix it with the item folder name:
+**Important:** `file_path` is not relative to the item folder. Always start it with the item folder name. You do not need to include the data-source folder — the pipeline adds it automatically when staging, so the same parameter file works wherever the item lives:
 
 ```
 My-Model.SemanticModel/definition/tables/my_parameter.tmdl
@@ -259,13 +259,31 @@ developer pushes to dev branch
     2. checks out this repo     →  deployment/
     3. installs Python deps from deployment/requirements.txt
     4. runs deployment/scripts/deploy.py:
-         a. walks src/ for .SemanticModel folders  ┐
-         b. walks src/ for .Report folders         ├─ into a temp staging dir
-         c. merges all parameter files → parameter.yml ┘
+         a. walks src/ for .SemanticModel folders  ┐ into a temp staging dir,
+         b. walks src/ for .Report folders         ├ keeping each item's
+         c. merges all parameter files → parameter.yml ┘ relative folder path
          d. deploys semantic models (with parameter substitution)
          e. deploys reports (auto-rebound to the correct semantic model)
          f. deletes staging dir
 ```
+
+---
+
+## Workspace folders
+
+The folder layout under the source folder is recreated in the Fabric workspace, so:
+
+```
+src/                                    Fabric workspace
+  health_and_safety/                      health_and_safety/
+    Health and Safety Model.SemanticModel   Health and Safety Model
+    Injury Analysis.Report                  Injury Analysis
+  public_targets/                         public_targets/
+    Public Targets.SemanticModel            Public Targets
+    Public Targets.Report                   Public Targets
+```
+
+This is fabric-cicd's default behaviour (it can be turned off with the `disable_workspace_folder_publish` feature flag, which this pipeline does not set). Deployed items are matched by name and type, so an item that moves to a different folder in the repo is moved in the workspace on the next deployment rather than duplicated.
 
 ---
 
@@ -281,10 +299,13 @@ This repo must be public, or "Accessible from repositories in the organisation" 
 Environment-level variables are only accessible in jobs that have `environment:` set. The deploy job uses `uses:` for the reusable workflow and cannot also use `environment:`. The gate job reads `vars.FABRIC_WORKSPACE_ID` and passes it as `outputs.workspace_id` — make sure your content repo workflow's gate job has `outputs: workspace_id: ${{ vars.FABRIC_WORKSPACE_ID }}` and the deploy job references it as `workspace_id: ${{ needs.gate.outputs.workspace_id }}`.
 
 **`Error loading parameter.yml`**  
-Check the YAML is valid — no tabs, no `[]` after the top-level key, and list items indented correctly under their parent key. The `file_path` inside each rule must be relative to the staging root (i.e. start with the item folder name, not `definition/`).
+Check the YAML is valid — no tabs, no `[]` after the top-level key, and list items indented correctly under their parent key. The `file_path` inside each rule must start with the item folder name, not `definition/`.
+
+**Items deployed to the workspace root instead of a folder**  
+Folders are created for sub-folders *between* `source_path` and the item. If a content repo workflow passes a per-site `source_path` (e.g. `src/site_a`), items directly inside `site_a` land in the workspace root; only deeper sub-folders become workspace folders. Items already deployed to the root by an earlier (flattened) run are moved into their folder on the next deployment, because fabric-cicd compares each deployed item's folder with the repo and moves it if they differ.
 
 **`Semantic model not found in the repository`**  
-This means `definition.pbir` uses `byPath` but the report's workspace instance can't find the semantic model. It usually means the `byPath` path is wrong. Check that the path in `definition.pbir` is `../My-Model.SemanticModel` (one level up, then the model folder name). The `..` navigates from inside the report item folder up to the staging root where the model folder sits.
+This means `definition.pbir` uses `byPath` but the report's workspace instance can't find the semantic model. It usually means the `byPath` path is wrong. Check that the path in `definition.pbir` is `../My-Model.SemanticModel` (one level up, then the model folder name). The `..` navigates from inside the report item folder up to the folder that contains the model folder, so the report and model must sit in the same folder (or the path must point to wherever the model really is).
 
 **`The report is still pointing at the wrong workspace after deployment`**  
 Open `definition.pbir` and confirm it uses `byPath`, not `byConnection`. Power BI Desktop may have overwritten it with a hardcoded `byConnection` string the last time you saved the report — re-apply the `byPath` change and push again.

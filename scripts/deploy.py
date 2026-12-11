@@ -36,24 +36,27 @@
 #       Public Targets.Report/
 #       Public Targets.parameter.yml             ← optional, per-model
 #
-# WHY A COMBINED STAGING DIRECTORY?
-# ---------------------------------
+# WHY A STAGING DIRECTORY (AND WHY IT KEEPS THE FOLDER STRUCTURE)
+# --------------------------------------------------------------
 # fabric-cicd resolves "byPath" references in report definition files by
 # looking up the referenced semantic model in the same FabricWorkspace
 # instance's item registry. That registry is built from a single
 # repository_directory — it only knows about items inside that one folder.
 #
-# Our content repos spread items across per-data-source sub-folders. If we
-# pointed a FabricWorkspace instance at one of those sub-folders, it would only
-# know about that data source's items, and a byPath lookup that crossed folders
-# would fail with "Semantic model not found in the repository."
+# fabric-cicd also turns every directory between repository_directory and an
+# item folder into a Fabric WORKSPACE FOLDER. So the shape of the directory
+# we hand it is the shape of the workspace.
 #
-# The solution is to copy every deployable item we find under the source folder
-# into a single temporary directory before deploying, then point ONE
-# FabricWorkspace instance at that combined directory. All semantic models and
-# reports are now in the same registry, so byPath lookups succeed and
-# fabric-cicd can automatically rebind each report to the correct semantic
-# model in the target workspace.
+# We therefore copy every deployable item under the source folder into one
+# temporary directory (so all models and reports share a single registry and
+# byPath lookups succeed) but we copy each item to the SAME RELATIVE PATH it
+# has under the source folder. e.g. with SOURCE_PATH=.../src:
+#
+#   src/health_and_safety/Injury Analysis.Report
+#     -> <staging>/health_and_safety/Injury Analysis.Report
+#     -> workspace folder "health_and_safety" containing "Injury Analysis"
+#
+# Items sitting directly in the source folder land in the workspace root.
 # =============================================================================
 
 import os
@@ -151,12 +154,13 @@ credential = ClientSecretCredential(
 
 
 # =============================================================================
-# 4. Build a combined staging directory
+# 4. Build a staging directory that mirrors the repo folder structure
 # =============================================================================
 # fabric-cicd requires all items it needs to cross-reference to be in the
-# same repository_directory. Because our repo spreads items across per-data-
-# source sub-folders, we create a temporary flat directory that contains only
-# the deployable item folders gathered from everywhere under the source folder.
+# same repository_directory, so we gather the deployable item folders into one
+# temporary directory. Crucially we do NOT flatten them: each item is copied to
+# the same path, relative to the source folder, that it has in the content
+# repo. fabric-cicd then creates matching folders in the Fabric workspace.
 #
 # We walk the source folder recursively and copy only folders whose names end
 # in ".SemanticModel" or ".Report" — this matches fabric-cicd's own item-folder
@@ -174,7 +178,7 @@ credential = ClientSecretCredential(
 # returns its path. We clean it up in the finally block whether the
 # deployment succeeds or fails.
 
-print("Building combined staging directory for deployment...")
+print("Building staging directory (preserving folder structure) for deployment...")
 
 
 def find_item_folders(root: Path):
@@ -226,32 +230,70 @@ def find_parameter_files(root: Path):
                 yield Path(current) / f
 
 
+def remap_file_paths(rules, staged_item_paths):
+    """Rewrite each rule's `file_path` so it matches the folder-preserving layout.
+
+    Parameter authors write file_path starting with the item folder name, e.g.
+    "My Model.SemanticModel/definition/tables/x.tmdl". That was correct when we
+    flattened everything to the staging root. Now the item may live in a
+    sub-folder (e.g. "sales/My Model.SemanticModel/..."), and fabric-cicd
+    resolves file_path relative to the staging root, so we prepend the item's
+    staged folder path here. Doing it in code means existing parameter files
+    keep working unchanged.
+
+    Paths that don't start with a known item folder (wildcards such as
+    "**/*.tmdl", or paths already including the folder) are left untouched.
+    """
+    def fix(path):
+        norm = path.replace("\\", "/")
+        lead = "/" if norm.startswith("/") else ""
+        first, _, rest = norm.lstrip("/").partition("/")
+        staged = staged_item_paths.get(first)
+        if staged is None:
+            return path
+        return lead + staged + ("/" + rest if rest else "")
+
+    for rule in rules:
+        if isinstance(rule, dict) and rule.get("file_path"):
+            fp = rule["file_path"]
+            rule["file_path"] = [fix(x) for x in fp] if isinstance(fp, list) else fix(fp)
+
+
 staging_dir = tempfile.mkdtemp(prefix="fabric_deploy_")
 
 try:
-    # ── Copy item folders into the flat staging directory ──────────────────
-    # Both ".SemanticModel" and ".Report" folders are copied to the staging
-    # root so they sit side-by-side, exactly as fabric-cicd expects for byPath
-    # resolution. If two items anywhere under the source folder share the same
-    # folder name they would collide in the flat staging dir — we detect that
-    # and fail with a clear message rather than silently overwriting.
+    # ── Copy item folders into the staging directory, keeping their paths ─────
+    # Each ".SemanticModel" / ".Report" folder is copied to
+    #   <staging>/<its path relative to the source folder>/<item folder>
+    # so report and model stay siblings (byPath "../Model.SemanticModel" keeps
+    # working) and fabric-cicd recreates the same folders in the workspace.
+    #
+    # Fabric item names must be unique per item type within a workspace, no
+    # matter which folder they sit in. The item folder name encodes both name
+    # and type, so we still fail fast on a duplicate folder name rather than
+    # letting one silently overwrite the other at publish time.
     models_copied = []
     reports_copied = []
+    seen_names = {}           # item folder name -> repo path (duplicate check)
+    staged_item_paths = {}    # item folder name -> posix path under staging root
     for item_path, suffix in find_item_folders(source_path):
-        dest = Path(staging_dir) / item_path.name
-        if dest.exists():
+        if item_path.name in seen_names:
             print(f"ERROR: Duplicate item folder name '{item_path.name}'.")
-            print("Two items under the source folder share the same name, which")
-            print("collides when staged into a single flat directory. Rename one")
-            print(f"of them. Conflicting path: {item_path}")
+            print("Fabric requires item names to be unique per type within a")
+            print("workspace, even across different folders. Rename one of them.")
+            print(f"Conflicting paths: {seen_names[item_path.name]} and {item_path}")
             sys.exit(1)
+        seen_names[item_path.name] = item_path
+
+        rel_path = item_path.relative_to(source_path)   # e.g. sales/My Report.Report
+        dest = Path(staging_dir) / rel_path
+        dest.parent.mkdir(parents=True, exist_ok=True)  # create intermediate folders
         shutil.copytree(str(item_path), str(dest))
-        if suffix == ".SemanticModel":
-            models_copied.append(item_path.name)
-            print(f"  Staged semantic model: {item_path.name}")
-        else:
-            reports_copied.append(item_path.name)
-            print(f"  Staged report: {item_path.name}")
+        staged_item_paths[item_path.name] = rel_path.as_posix()
+
+        kind = "semantic model" if suffix == ".SemanticModel" else "report"
+        (models_copied if suffix == ".SemanticModel" else reports_copied).append(item_path.name)
+        print(f"  Staged {kind}: {rel_path.as_posix()}")
 
     # ── Merge parameter files into a single parameter.yml ──────────────────
     # fabric-cicd always looks for one parameter.yml at the root of
@@ -262,15 +304,18 @@ try:
     # The two top-level keys fabric-cicd understands (key_value_replace and
     # find_replace) are both lists of rules, so merging is just concatenating
     # the lists. Each rule stays scoped to its model on its own: key_value_replace
-    # rules use `item_name`, and find_replace rules use a `file_path` prefixed
-    # with the item folder name. Those file_path values are relative to the
-    # staging root, and because every item folder is staged at that root, the
-    # existing paths continue to work unchanged.
+    # rules use `item_name`, and find_replace rules use a `file_path` that starts
+    # with the item folder name. fabric-cicd resolves file_path relative to the
+    # staging root, where items now sit in their original sub-folders, so we
+    # rewrite those paths with remap_file_paths() while merging.
     parameter_files = list(find_parameter_files(source_path))
     merged_parameters = {}
     for pf in parameter_files:
         with open(pf, "r") as fh:
             data = yaml.safe_load(fh) or {}
+        for rules in data.values():
+            if isinstance(rules, list):
+                remap_file_paths(rules, staged_item_paths)
         for key, value in data.items():
             if isinstance(value, list):
                 merged_parameters.setdefault(key, []).extend(value)
