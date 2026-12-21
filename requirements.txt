@@ -8,3 +8,8 @@ fabric-cicd
 # Azure authentication library. Provides ClientSecretCredential, which the
 # deploy script uses to authenticate as a service principal.
 azure-identity
+
+# YAML parser used by deploy.py to read and merge the per-model parameter
+# files into a single parameter.yml. It is also a transitive dependency of
+# fabric-cicd, but is pinned here explicitly because deploy.py imports it.
+PyYAML

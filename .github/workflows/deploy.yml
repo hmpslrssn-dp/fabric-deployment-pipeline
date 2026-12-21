@@ -26,28 +26,42 @@ on:
         type: string
 
       environment_name:
-        description: "The target environment name — must match the branch name and the Fabric workspace (dev, test, or prod)"
+        description: "The target environment name — must match the Fabric workspace (dev, qa, or prod)"
         required: true
         type: string
+
+      content_branch:
+        description: "The branch to check out from the content repo. Defaults to environment_name. Set this when your branch name differs from the environment name (e.g. the main branch targeting the prod environment)."
+        required: false
+        type: string
+        default: ""
 
       workspace_id:
         description: "The GUID of the Fabric workspace to deploy into for this environment"
         required: true
         type: string
 
-      # These two inputs have defaults so content repos don't need to specify
-      # them unless their folder structure differs from the convention.
-      reports_path:
-        description: "Path to the reports folder within the content repo, relative to the repo root"
+      # Optional. The GUID of the content repo's DEV workspace. Thin reports
+      # (byConnection) are built against the model in dev; the deploy script
+      # uses this ID to confirm which model each one really uses before
+      # rebinding it to the target environment's model. Pass the same value
+      # for every environment. Leave it out and byConnection reports are
+      # deployed unchanged (with a warning in the log).
+      dev_workspace_id:
+        description: "The GUID of the content repo's dev Fabric workspace, used to verify and rebind byConnection reports"
         required: false
         type: string
-        default: "artifacts/reports"
+        default: ""
 
-      semantic_models_path:
-        description: "Path to the semantic models folder within the content repo, relative to the repo root"
+      # This input has a default so content repos don't need to specify it
+      # unless their top-level source folder is named something other than
+      # "src". The script walks this folder recursively, picking up every
+      # .Report and .SemanticModel item from the per-data-source sub-folders.
+      source_path:
+        description: "Path to the top-level source folder within the content repo, relative to the repo root"
         required: false
         type: string
-        default: "artifacts/semantic-models"
+        default: "src"
 
     # ── Secrets ─────────────────────────────────────────────────────────────
     # Secrets are like inputs but for sensitive values — they are masked in
@@ -57,10 +71,14 @@ on:
     # used to authenticate to Fabric. These are stored once at the org or
     # central-repo level and passed in by each calling workflow.
     #
-    # GH_PAT is a GitHub Personal Access Token with read access to the content
-    # repositories. The central repo's default GITHUB_TOKEN only grants access
-    # to the central repo itself, so a PAT is required to check out a different
-    # repo's code. See the README for how to create and store this token.
+    # GH_PAT is the credential used to check out the content repo. Despite the
+    # name, no Personal Access Token needs to exist: content repos pass their
+    # own built-in GITHUB_TOKEN as this secret (GH_PAT: ${{ secrets.GITHUB_TOKEN }}).
+    # In a reusable workflow the token is scoped to the CALLER's repo, and the
+    # only repo we check out with it is that same caller (inputs.content_repo),
+    # so the built-in token already has the read access it needs — nothing to
+    # create, store, or rotate. The name is kept generic so a real PAT could be
+    # supplied instead if a caller ever needed to deploy from a different repo.
     secrets:
       AZURE_CLIENT_ID:
         required: true
@@ -83,20 +101,27 @@ jobs:
       # ── Step 1: Check out the content repo ────────────────────────────────
       # This downloads the reports, semantic models, and parameter file from
       # the calling repository onto the runner. We check out the branch that
-      # matches the target environment (dev / test / prod) so we always deploy
+      # matches the target environment (dev / qa / prod) so we always deploy
       # the right version of the content for that environment.
       #
       # path: content puts the files in a subfolder called "content" so they
       # don't collide with the deployment repo files we check out next.
       #
-      # token uses the GH_PAT secret rather than the default GITHUB_TOKEN
-      # because GITHUB_TOKEN is scoped to the repo where the workflow lives
-      # (this central repo), and cannot read other repositories.
+      # token uses the GH_PAT secret. The caller passes its own GITHUB_TOKEN as
+      # GH_PAT, and because that token is scoped to the caller's repo — which is
+      # exactly the repo we're checking out here — it has the read access needed.
+      # We don't rely on github.token directly because, inside a reusable
+      # workflow, secrets must be passed in explicitly by the caller.
+      #
+      # ref uses content_branch when provided, falling back to environment_name.
+      # This allows repos where the branch name differs from the environment name
+      # (e.g. the main branch targeting the prod environment) to check out the right
+      # branch while still deploying to the correct Fabric workspace.
       - name: Check out content repo
         uses: actions/checkout@v4
         with:
           repository: ${{ inputs.content_repo }}
-          ref: ${{ inputs.environment_name }}
+          ref: ${{ inputs.content_branch || inputs.environment_name }}
           path: content
           token: ${{ secrets.GH_PAT }}
 
@@ -135,20 +160,20 @@ jobs:
         run: pip install -r deployment/requirements.txt
 
       # ── Step 5: Run the deployment script ─────────────────────────────────
-      # The deploy script needs to know where the artifact folders are. Because
+      # The deploy script needs to know where the source folder is. Because
       # both repos were checked out into subfolders, we build the full absolute
-      # paths here and pass them as environment variables.
+      # path here and pass it as an environment variable.
       #
       # github.workspace is the absolute path to the runner's working directory,
       # e.g. /home/runner/work/fabric-deployment-pipeline/fabric-deployment-pipeline
-      # Appending /content/artifacts/reports gives the full path to the reports.
+      # Appending /content/src gives the full path to the content repo's source.
       - name: Deploy reports and semantic models
         env:
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           FABRIC_WORKSPACE_ID: ${{ inputs.workspace_id }}
+          DEV_WORKSPACE_ID: ${{ inputs.dev_workspace_id }}
           ENVIRONMENT_NAME: ${{ inputs.environment_name }}
-          REPORTS_PATH: ${{ github.workspace }}/content/${{ inputs.reports_path }}
-          SEMANTIC_MODELS_PATH: ${{ github.workspace }}/content/${{ inputs.semantic_models_path }}
+          SOURCE_PATH: ${{ github.workspace }}/content/${{ inputs.source_path }}
         run: python deployment/scripts/deploy.py
