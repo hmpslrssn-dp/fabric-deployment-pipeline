@@ -329,6 +329,104 @@ This is fabric-cicd's default behaviour (it can be turned off with the `disable_
 
 ---
 
+## Semantic model testing
+
+Content repos can test their semantic models on every pull request, before the change is merged. The tests are DAX queries kept in the content repo; this repo holds the code that runs them.
+
+### How it works
+
+```
+PR opened against dev or qa
+         │
+         ▼
+  deploy job (deploy.yml, environment "ci", content_branch = PR merge commit)
+    deploys the PR's version of the content to the shared CI workspace
+         │
+         ▼
+  test job (run-tests.yml)
+    1. refreshes each tested model and waits      (scripts/refresh_dataset.py)
+    2. runs tests/<model>/*.dax against the model (scripts/run_tests.py)
+       of the same name
+    3. writes a failure table to the run page and uploads JUnit XML
+```
+
+The comparisons happen inside the model, in DAX. Each test file returns rows with the columns `TestName | Expected | Actual | Passed`, usually built with assertion UDFs such as `Test.AreClose`. The runner sends each file and checks the `Passed` column. A test file gives the same result in DAX query view as in the pipeline, which makes failures easy to debug.
+
+### Test file rules
+
+- Give each semantic model its own folder under `tests/`, named **exactly** like the model in the workspace (names are case-sensitive), and put its test files in it as `*.dax`:
+
+  ```
+  tests/
+    Health and Safety Model/
+      structure.tests.dax
+      spefr.tests.dax
+      baselines/spefr.yml     ← baseline config, not run
+    Industrial Hygiene/
+      structure.tests.dax
+  ```
+
+  The scripts look up each model's dataset ID by folder name, so no IDs need storing, and a test file can only run against the model it sits under. A folder that matches no model in the workspace is reported as a **failure** (with the closest name found), so a typo or a renamed model can't make tests quietly stop running. Folders starting with `_` or `.` are ignored, and a model folder with no `.dax` files yet is skipped with a warning.
+- Each file contains exactly **one** `EVALUATE`. The Power BI Execute Queries API runs one query per request.
+- Each file returns the four standard columns: `TestName`, `Expected`, `Actual` and `Passed`.
+- A file that errors, is missing a column, or returns no rows counts as a **failure**, never as a pass.
+
+### Setting up a content repo
+
+1. Copy `examples/content-repo-tests-workflow.yml` to `.github/workflows/test.yml` in the content repo and follow the setup notes at the top of the file. You'll need a `ci` GitHub environment, `ci` values in the model's parameter file, and the service principal on the CI workspace.
+2. Add the assertion UDFs, e.g. `Test.AreClose`, to the semantic model so the test files can call them.
+3. Start with `fail_on_error: false`. Once the tests have run reliably for a while, switch it to `true` and make the test job a required status check on `dev` and `qa`. Also turn on **Require branches to be up to date before merging**, so the tests rerun if the target branch moves.
+
+Tests run on PRs into `dev` (every change) and `qa` (all of dev's changes together, since separately tested changes can still break in combination). PRs into `main` are skipped because they promote already-tested content. If hotfixes merge straight into `main`, add it to the workflow's triggers.
+
+### Generating a regression baseline
+
+`scripts/generate_measure_baseline.py` snapshots measure values from a trusted model and writes data-driven test files. Each **suite** (SPEFR, TRIFR, actions, ...) has its own YAML config in the content repo, so the script stays generic:
+
+```
+content-repo/
+  tests/
+    Health and Safety Model/
+      baselines/              ← suite configs for this model (you edit these)
+        spefr.yml
+        trifr.yml
+      spefr.tests.dax         ← generated test files (never edited by hand)
+      trifr.tests.dax
+```
+
+Each generated file is written to the folder above its config, i.e. into the model's own test folder, so a baseline always ends up next to the model it was taken from.
+
+A config sets the suite's **dimensions** (the grain: one test per combination, e.g. site × month), its **filters**, and its **measures**. See `examples/baselines/` for annotated examples, including one with a different grain.
+
+Run it by hand from the content repo root, not in the pipeline:
+
+```bash
+# Requires AZURE_CLIENT_ID / AZURE_CLIENT_SECRET / AZURE_TENANT_ID in the environment
+pip install -r <path-to>/fabric-deployment-pipeline/requirements.txt
+
+# One suite (the model is found by name; --dataset-id <guid> also works)
+python <path-to>/fabric-deployment-pipeline/scripts/generate_measure_baseline.py \
+    --workspace-id <guid> --dataset-name "Health and Safety Model" \
+    --config "tests/Health and Safety Model/baselines/spefr.yml"
+
+# Every suite for a model
+python <path-to>/fabric-deployment-pipeline/scripts/generate_measure_baseline.py \
+    --workspace-id <guid> --dataset-name "Health and Safety Model" \
+    --config-dir "tests/Health and Safety Model/baselines"
+```
+
+All configs are validated before any query runs, so a typo is reported with the file name straight away. Commit the generated files. Re-run a suite only after confirming a legitimate data change, and commit the result in a PR so reviewers can see exactly which expected values moved.
+
+### Running tests locally
+
+```bash
+python scripts/run_tests.py --workspace-id <guid> --models-dir <content-repo>/tests
+```
+
+Exit codes: `0` passed, `1` tests failed or a test file errored, `2` setup problem (e.g. missing credentials).
+
+---
+
 ## Troubleshooting
 
 **`Secret GH_PAT is required, but not provided`**  
@@ -367,9 +465,21 @@ The service principal can't read the dev workspace. Check that `DEV_FABRIC_WORKS
 .github/
   workflows/
     deploy.yml          reusable workflow (called by content repos via workflow_call)
+    run-tests.yml       reusable workflow that refreshes a model and runs its DAX tests
 examples/
-  content-repo-workflow.yml   template — copy this into each content repo
+  content-repo-workflow.yml         template — deployment workflow for each content repo
+  content-repo-tests-workflow.yml   template — PR test workflow for content repos that opt in
+  workspace-mapping.json            example folder → workspace mapping for content repos
+  baselines/                        example baseline suite configs
 scripts/
-  deploy.py             Python script that performs the actual deployment
-requirements.txt        Python dependencies (fabric-cicd, azure-identity)
+  deploy.py                     Python script that performs the actual deployment
+  run_tests.py                  runs tests/<model>/*.dax against each deployed model
+  refresh_dataset.py            refreshes a model and waits for it to finish
+  generate_measure_baseline.py  creates regression baseline test files from suite configs (run by hand)
+  pbi_testing/                  shared code for the testing scripts
+    client.py                   auth + Power BI API calls (queries, refresh), with retries
+    dax.py                      helpers for safely building DAX text
+    log.py                      shared logging setup (one format, --verbose)
+    models.py                   finds model test folders (tests/<model name>/)
+requirements.txt        Python dependencies (fabric-cicd, azure-identity, PyYAML, requests)
 ```

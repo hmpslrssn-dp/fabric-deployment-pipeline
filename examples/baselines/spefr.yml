@@ -1,0 +1,53 @@
+# =============================================================================
+# Example baseline suite config: SPEFR by site and month for 2025.
+#
+# Copy into your content repo as tests/baselines/<suite>.yml, then run:
+#   python <path-to>/scripts/generate_measure_baseline.py \
+#       --workspace-id <guid> --dataset-id <guid> --config tests/baselines/spefr.yml
+#
+# This writes tests/spefr.tests.dax (next to the baselines folder), which
+# run_tests.py picks up automatically.
+# =============================================================================
+
+# Optional. Used in log messages and the default output file name.
+# Defaults to the config file name (spefr.yml -> "spefr").
+name: spefr
+
+# Optional. Where to write the test file, relative to where you run the script.
+# Default: tests/<name>.tests.dax when the config sits in tests/baselines/.
+# output: tests/spefr.tests.dax
+
+# The GRAIN of the tests: one test per combination of these columns, per measure.
+# Use text columns (e.g. YearMonth) rather than Date columns: dates come back
+# from the API as text and are stored as text.
+# Leave the list out entirely for a single total-level test per measure.
+dimensions:
+  - { table: Site, column: SiteName }
+  - { table: Date, column: YearMonth }
+
+# Filters apply both when the baseline is snapshotted AND when the tests run,
+# so the tests always calculate in exactly the context of the baseline.
+#   values:         keep only these values (numbers stay numbers: 2025, not "2025")
+#   exclude_blank:  keep everything except blank/empty values
+filters:
+  - { table: Date, column: Year, values: [2025] }
+  - { table: Site, column: site_category, values: [Operational] }
+  # BU-level rows have no site name, so exclude them from a site-level suite.
+  # Once the hierarchy level column exists, replace this with:
+  # - { table: Site, column: hierarchy_level, values: [Site] }
+  - { table: Site, column: SiteName, exclude_blank: true }
+
+# label: measure name in the model.
+# The LABEL appears in test names ("SPEFR YTD | Cadia | 2025-07"), so keep it
+# stable: renaming a label means regenerating the baseline.
+# Including the numerator and denominator means a failing rate can be traced
+# to whichever component moved.
+measures:
+  SPEFR: SPEFR
+  SPEFR YTD: SPEFR YTD
+  SPEFR 12MMA: SPEFR 12MMA
+  SPE Count: SPE Count
+  Exposure Hours: Exposure Hours
+
+# Optional. Maximum allowed difference between expected and actual. Default 0.0001.
+tolerance: 0.0001

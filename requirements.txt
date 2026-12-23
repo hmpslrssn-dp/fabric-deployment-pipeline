@@ -1,15 +1,21 @@
-# Python packages required by scripts/deploy.py.
-# These are installed by the GitHub Actions workflow before the deploy script runs.
+# Python packages required by the scripts in scripts/.
+# These are installed by the GitHub Actions workflows before the scripts run.
 
 # Microsoft's open-source library for deploying Power BI / Fabric items
-# via the Fabric REST API.
+# via the Fabric REST API. Used by deploy.py.
 fabric-cicd
 
 # Azure authentication library. Provides ClientSecretCredential, which the
-# deploy script uses to authenticate as a service principal.
+# deploy and testing scripts use to authenticate as a service principal.
 azure-identity
 
 # YAML parser used by deploy.py to read and merge the per-model parameter
 # files into a single parameter.yml. It is also a transitive dependency of
 # fabric-cicd, but is pinned here explicitly because deploy.py imports it.
+# generate_measure_baseline.py also uses it to read the baseline suite
+# configs (tests/baselines/*.yml in content repos).
 PyYAML
+
+# HTTP library used by the testing scripts (pbi_testing/client.py) to call
+# the Power BI REST API (Execute Queries, dataset refresh).
+requests
