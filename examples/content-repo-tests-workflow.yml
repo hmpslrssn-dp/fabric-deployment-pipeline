@@ -1,0 +1,109 @@
+# =============================================================================
+# content-repo-tests-workflow.yml
+#
+# TEMPLATE: copy this file into your content repository at:
+#   .github/workflows/test.yml
+#
+# Runs the semantic model tests on every pull request into dev and qa, BEFORE
+# the change is merged:
+#   1. deploy the PR's version of the content to the shared CI workspace
+#   2. refresh the models and run the tests in tests/<model name>/*.dax
+#
+# What gets tested is the RESULT OF THE MERGE: the PR's changes combined with
+# the latest target branch, not the PR branch on its own (see github.sha below).
+#
+# Once the tests are stable, in the branch protection for dev and qa
+# (Settings → Branches):
+#   - make the "test" job a required status check, so a PR with failing
+#     tests can't be merged
+#   - turn on "Require branches to be up to date before merging", so the tests
+#     are rerun if the target branch changes after they last ran
+#
+# THINGS TO SET UP BEFORE USING THIS TEMPLATE
+# -------------------------------------------
+# 1. Replace "your-org" with your GitHub organisation name.
+# 2. In Settings → Environments, create an environment named "ci" with variables:
+#      - FABRIC_WORKSPACE_ID = GUID of the CI workspace
+#    No dataset IDs are needed: put each model's tests in tests/<model name>/,
+#    named exactly like the semantic model, and the IDs are looked up by name.
+# 3. Set source_path in the deploy job below to the src/ folder that holds
+#    the model under test (e.g. src/health_and_safety).
+# 4. Add "ci" values to that model's parameter file, so the CI copy of the
+#    model points at the CI data (e.g. the frozen hsse_ci schema).
+# 5. Add the service principal to the CI workspace as Member or Admin.
+# =============================================================================
+
+name: Test semantic models
+
+# dev: every change is tested on its way in.
+# qa:  the promotion PR tests all the changes merged into dev TOGETHER. Each
+#      feature PR was only tested on its own, and two changes that pass
+#      separately can still break something in combination.
+# main is left out: qa -> main promotes content that was already tested on its
+# way into qa. If hotfixes ever merge straight into main (skipping dev and qa),
+# add main here too, or those hotfixes go untested.
+on:
+  pull_request:
+    branches:
+      - dev
+      - qa
+
+# All PRs share ONE CI workspace, so only one run may use it at a time.
+# Others wait in a queue rather than overwriting each other's deployment.
+# cancel-in-progress: false, so a run is never cut off halfway through.
+concurrency:
+  group: ci-workspace-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+
+  # Reads the "ci" environment's variables and passes them on, because jobs
+  # that call a reusable workflow can't use "environment:" themselves (same
+  # pattern as the gate job in the deploy workflow).
+  gate:
+    name: Read CI settings
+    runs-on: ubuntu-latest
+    environment: ci
+    outputs:
+      workspace_id: ${{ vars.FABRIC_WORKSPACE_ID }}
+    steps:
+      - run: echo "Testing PR #${{ github.event.pull_request.number }} in the CI workspace."
+
+  deploy:
+    name: Deploy PR to CI workspace
+    needs: gate
+    uses: your-org/fabric-deployment-pipeline/.github/workflows/deploy.yml@main
+    with:
+      content_repo: ${{ github.repository }}
+      environment_name: ci                                     # Selects the "ci" values in the parameter files
+      # For pull_request events, github.sha is GitHub's test MERGE commit: the PR
+      # branch as if already merged into the target branch. Deploying that (not the
+      # PR branch's own head commit) means the tests also catch conflicts with
+      # changes merged into the target since the branch was created.
+      # A commit SHA works here as well as a branch name.
+      content_branch: ${{ github.sha }}
+      workspace_id: ${{ needs.gate.outputs.workspace_id }}
+      source_path: src/health_and_safety                       # The folder holding the model under test
+    secrets:
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      GH_PAT: ${{ secrets.GITHUB_TOKEN }}
+
+  test:
+    name: Run semantic model tests
+    needs: [gate, deploy]   # Only test a deployment that succeeded
+    uses: your-org/fabric-deployment-pipeline/.github/workflows/run-tests.yml@main
+    with:
+      content_repo: ${{ github.repository }}
+      ref: ${{ github.sha }}            # Tests from the same merge commit as the deployed model
+      workspace_id: ${{ needs.gate.outputs.workspace_id }}
+      models_dir: tests     # One subfolder per semantic model, named exactly like the model
+      # Start with false: results are reported but don't block merging.
+      # Change to true once the tests have run reliably for a while.
+      fail_on_error: false
+    secrets:
+      AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+      AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      GH_PAT: ${{ secrets.GITHUB_TOKEN }}

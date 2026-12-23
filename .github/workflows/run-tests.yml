@@ -1,0 +1,139 @@
+name: Run semantic model tests
+
+# ─── How this workflow is triggered ──────────────────────────────────────────
+# Like deploy.yml, this is a REUSABLE workflow: it only runs when a content
+# repo's workflow calls it. Content repos own their tests (the tests/*.dax
+# files); this repo owns the code that runs them. Teams opt in by calling
+# this workflow, and opt out by not calling it.
+#
+# Typical use: a content repo deploys a PR's changes to a CI workspace with
+# deploy.yml, then calls this workflow to refresh that model and run its tests.
+# See examples/content-repo-tests-workflow.yml.
+on:
+  workflow_call:
+
+    inputs:
+
+      content_repo:
+        description: "The content repository holding the tests, in org/repo-name format"
+        required: true
+        type: string
+
+      ref:
+        description: "The git ref (branch, tag or SHA) of the content repo to take the tests from"
+        required: true
+        type: string
+
+      workspace_id:
+        description: "GUID of the Fabric workspace containing the models under test"
+        required: true
+        type: string
+
+      # No dataset IDs needed: each subfolder of models_dir is named exactly like
+      # a semantic model in the workspace, and the scripts look the IDs up by name
+      models_dir:
+        description: "Tests folder with one subfolder per semantic model (named like the model), relative to the content repo root"
+        required: false
+        type: string
+        default: "tests"
+
+      refresh_before_test:
+        # fabric-cicd deploys the model definition but doesn't load data.
+        # Leave this on unless the caller refreshes the model itself.
+        description: "Refresh the model (and wait for it) before running the tests"
+        required: false
+        type: boolean
+        default: true
+
+      fail_on_error:
+        # Start new test suites with false: results are reported but don't
+        # block merges. Switch to true once the tests have proven stable.
+        description: "Fail the workflow when any test fails"
+        required: false
+        type: boolean
+        default: true
+
+    secrets:
+      AZURE_CLIENT_ID:
+        required: true
+      AZURE_CLIENT_SECRET:
+        required: true
+      AZURE_TENANT_ID:
+        required: true
+      GH_PAT:
+        required: true
+
+
+jobs:
+  test:
+    name: Test ${{ inputs.content_repo }}
+    runs-on: ubuntu-latest
+
+    steps:
+
+      # ── Step 1: Check out the content repo's tests ─────────────────────────
+      # Uses the ref passed in, so a PR is tested with the tests from that PR
+      # (a PR can add or change tests alongside the model change).
+      - name: Check out content repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.content_repo }}
+          ref: ${{ inputs.ref }}
+          path: content
+          token: ${{ secrets.GH_PAT }}
+
+      # ── Step 2: Check out this repo's scripts ───────────────────────────────
+      # Explicit repository: for the same reason as in deploy.yml. Inside a
+      # reusable workflow, github.repository is the CALLER's repo.
+      - name: Check out deployment repo
+        uses: actions/checkout@v4
+        with:
+          repository: hmpslrssn-dp/fabric-deployment-pipeline
+          path: deployment
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r deployment/requirements.txt
+
+      # ── Step 3: Refresh the model ──────────────────────────────────────────
+      - name: Refresh semantic models
+        if: ${{ inputs.refresh_before_test }}
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+        run: >
+          python deployment/scripts/refresh_dataset.py
+          --workspace-id "${{ inputs.workspace_id }}"
+          --models-dir "content/${{ inputs.models_dir }}"
+
+      # ── Step 4: Run the tests ──────────────────────────────────────────────
+      # run_tests.py also writes a failure table to the run page
+      # (GITHUB_STEP_SUMMARY), so failures are visible without opening logs.
+      # --fail-on-error / --no-fail-on-error is chosen from the boolean input.
+      - name: Run tests
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+        run: >
+          python deployment/scripts/run_tests.py
+          --workspace-id "${{ inputs.workspace_id }}"
+          --models-dir "content/${{ inputs.models_dir }}"
+          --junit test-results.xml
+          ${{ inputs.fail_on_error && '--fail-on-error' || '--no-fail-on-error' }}
+
+      # ── Step 5: Keep the detailed results ──────────────────────────────────
+      # if: always() so the results are uploaded even (especially) when tests
+      # fail. The JUnit file can be downloaded from the run page.
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: semantic-model-test-results
+          path: test-results.xml
+          if-no-files-found: ignore

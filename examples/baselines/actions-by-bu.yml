@@ -1,0 +1,27 @@
+# =============================================================================
+# Example baseline suite config: a different grain.
+#
+# Not every suite is "per site per month". Actions can be assigned at BU
+# level, so this example tests them by BU and month, plus action status.
+# Table, column and measure names here are placeholders: replace them with
+# the ones in your model.
+# =============================================================================
+
+name: actions
+
+dimensions:
+  - { table: Site, column: BusinessUnit }
+  - { table: Date, column: YearMonth }
+  - { table: Action Status, column: Status }
+
+filters:
+  - { table: Date, column: Year, values: [2025] }
+  - { table: Site, column: BusinessUnit, exclude_blank: true }
+
+measures:
+  Actions Raised: Actions Raised
+  Actions Closed: Actions Closed
+  Actions Overdue: Actions Overdue
+
+# Counts are whole numbers, so any difference at all is a real change
+tolerance: 0
